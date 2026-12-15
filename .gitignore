@@ -5,3 +5,4 @@ __pycache__/
 .venv/
 dataset/raw/
 dataset/eval/
+dataset/private/
