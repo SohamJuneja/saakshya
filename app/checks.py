@@ -203,9 +203,9 @@ def verdict(prov, meta, recap, ela):
         title = "LIKELY A PHOTO OF A SCREEN" if recap["screen_like"] else "SUSPICIOUS"
         return "suspicious", title, flags
 
-    reasons.append("No provenance, but no red flags found")
+    reasons.append("Cannot confirm this is a real camera photo: no Content Credentials")
     if not meta["camera"]:
-        reasons.append("No camera information in metadata")
+        reasons.append("No camera information in metadata (common in AI-generated or exported images)")
     return "unverified", "UNVERIFIED", reasons
 
 
