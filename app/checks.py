@@ -31,6 +31,7 @@ from moire import moire_score, load_gray, spectrum, residual_peaks, BAND  # noqa
 
 CA_CERT = ROOT / "certs" / "ca_cert.pem"
 DEFAULT_THRESHOLD = 3.5        # re-tuned on real phone pilot (Experiment 3, S25 Ultra); was 5.3 on simulated data
+ELA_THRESHOLD = 6              # ELA unevenness above this is flagged as a possible local edit
 
 AI_MARKERS = {
     "trainedAlgorithmicMedia": "C2PA/IPTC tag: trained algorithmic media (AI-generated)",
@@ -195,7 +196,7 @@ def verdict(prov, meta, recap, ela):
         flags.append(f"Grid-like frequency peaks (score {recap['score']} >= {recap['threshold']}): typical of a photo of a screen or of AI image upscaling")
     if meta["editor_hints"]:
         flags.append("Edited with: " + ", ".join(meta["editor_hints"]))
-    if ela["unevenness"] > 6:
+    if ela["unevenness"] > ELA_THRESHOLD:
         flags.append(f"Uneven compression error (ELA {ela['unevenness']}), possible local edit")
     if prov["has_manifest"] and prov["valid"]:
         flags.append(f"Signed, but not by a device we trust (signer: {prov['signer'] or 'unknown'})")
