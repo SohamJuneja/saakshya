@@ -18,6 +18,8 @@ question and returns plain data, so the app (or a script) can show it.
                   pixels only, so it still works when metadata was
                   stripped. Optional: needs requirements-ml.txt, and can be
                   switched off with SAAKSHYA_LAYER5=off.
+  6. Document     Aadhaar Secure QR: is the QR signed by UIDAI? (app/aadhaar_qr.py)
+                  OFF unless SAAKSHYA_AADHAAR=on. Returns masked data only.
 
 No single layer is proof. The final verdict combines them.
 """
@@ -268,6 +270,45 @@ def check_ai_pixels(img):
     return out
 
 
+# ----------------------------------------------------------------- 6. document
+DOC_GENUINE = "Aadhaar QR signed by UIDAI: genuine data"
+DOC_FORGED = "Aadhaar QR signature does not verify against UIDAI's public key"
+DOC_UNVERIFIABLE = "No signed Secure QR found; cannot verify"
+
+
+def check_document_layer(img):
+    """Aadhaar Secure QR check. Off unless SAAKSHYA_AADHAAR=on, so the public
+    deployment never processes identity documents by default."""
+    if os.environ.get("SAAKSHYA_AADHAAR", "").strip().lower() != "on":
+        return {"enabled": False, "status": None, "reason": "off (set SAAKSHYA_AADHAAR=on)"}
+    try:
+        import aadhaar_qr
+    except ImportError as e:
+        return {"enabled": False, "status": None, "reason": f"not available: {e}"}
+    out = aadhaar_qr.check_document(img)
+    out["enabled"] = True
+    return out
+
+
+def _with_document(result, doc):
+    """Adds the document layer to a finished verdict. A forged UIDAI signature
+    overrides everything; a valid one is added as the first reason."""
+    level, title, reasons = result
+    if not doc or not doc.get("enabled") or not doc.get("qr_found"):
+        return result
+    if doc["status"] == "SIGNATURE_INVALID":
+        extra = [DOC_FORGED]
+        if doc.get("generated_at") and doc.get("date_covered_by_certs") is False:
+            extra.append(f"Note: QR timestamp {doc['generated_at']} is outside the validity "
+                         "of every UIDAI certificate we hold")
+        return "fake", "FORGED DOCUMENT", extra + reasons
+    if doc["status"] == "SIGNATURE_VALID":
+        return level, title, [DOC_GENUINE] + reasons
+    if doc["status"] == "QR_NOT_AADHAAR" and doc.get("looks_like_aadhaar"):
+        return level, title, reasons + [DOC_UNVERIFIABLE]
+    return result
+
+
 # ------------------------------------------------------------------- verdict
 def verdict(prov, meta, recap, ela, aipix=None):
     """Combines the layers into one result: (level, title, reasons)."""
@@ -335,7 +376,8 @@ def analyse(data, threshold=DEFAULT_THRESHOLD):
     recap = check_recapture(img, threshold)
     ela = check_ela(img)
     aipix = check_ai_pixels(img)
-    level, title, reasons = verdict(prov, meta, recap, ela, aipix)
+    doc = check_document_layer(img)
+    level, title, reasons = _with_document(verdict(prov, meta, recap, ela, aipix), doc)
     return {"level": level, "title": title, "reasons": reasons,
             "provenance": prov, "metadata": meta, "recapture": recap, "ela": ela,
-            "ai_pixels": aipix}
+            "ai_pixels": aipix, "document": doc}

@@ -52,6 +52,7 @@ VERDICT_CLASS = {
     "AI-GENERATED": "ai", "LIKELY AI-GENERATED": "ai",
     "UNNATURAL FREQUENCY PATTERN": "screen",
     "TAMPERED AFTER SIGNING": "edited", "SUSPICIOUS": "edited",
+    "FORGED DOCUMENT": "edited",       # only with SAAKSHYA_AADHAAR=on
 }
 
 

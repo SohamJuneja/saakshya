@@ -47,7 +47,7 @@ with st.sidebar:
                           help="Re-tuned on our first real phone photos (Experiment 3). "
                                "Was 5.3 on simulated data.")
     st.caption("Layers: provenance (C2PA) · metadata · recapture (FFT moire) · tampering (ELA) "
-               "· AI pixel analysis")
+               "· AI pixel analysis · document check (Aadhaar Secure QR, off by default)")
 
 
 def show_verdict(r):
@@ -100,6 +100,46 @@ def show_layers(r, img):
         st.write(f"Mean error {e['mean_error']} · unevenness {e['unevenness']}")
         st.image(e["heatmap"], caption="ELA heatmap: edited regions often glow differently",
                  width=420)
+    show_document(r["document"], img)
+
+
+DOC_STATUS_TEXT = {
+    "SIGNATURE_VALID": "✅ Secure QR signed by UIDAI",
+    "SIGNATURE_INVALID": "❌ Secure QR signature does NOT verify",
+    "QR_NOT_AADHAAR": "⚠️ QR found, but it is not a signed Aadhaar Secure QR",
+}
+
+
+def show_document(d, img):
+    st.markdown("<div class='layer'>Layer 6 · Document check (Aadhaar Secure QR)</div>",
+                unsafe_allow_html=True)
+    if not d.get("enabled"):
+        st.caption("Document check is off on this deployment.")
+        return
+    if not d.get("qr_found"):
+        st.write("No QR code found in this image.")
+        return
+    st.write(f"**{DOC_STATUS_TEXT.get(d['status'], d['status'])}**")
+    if d["status"] == "QR_NOT_AADHAAR":
+        st.caption(d.get("detail") or "")
+        return
+    left, right, info = st.columns([2, 1, 2])
+    with left:
+        st.image(img, caption="Uploaded image", width="stretch")
+    with right:
+        if d.get("photo") is not None:
+            st.image(d["photo"], caption="Photo inside the QR", width=160)
+        else:
+            st.caption("No photo could be decoded from the QR.")
+    with info:
+        st.write(f"**Name:** {d.get('masked_name') or '-'}")
+        st.write(f"**Year of birth:** {d.get('year_of_birth') or '-'}")
+        st.write(f"**Reference ID ends:** {d.get('ref_last4') or '-'}")
+        st.write(f"**QR generated:** {d.get('generated_at') or 'unknown'}")
+        if d.get("signer"):
+            st.write(f"**Signed with:** {d['signer']}")
+    st.caption("Valid signature proves the QR data is genuine, not that the printed details "
+               "match it. Compare the QR photo and details with the card.")
 
 
 tab1, tab2 = st.tabs(["🔍 Verify any image", "📷 Capture and sign"])
