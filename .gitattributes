@@ -1,0 +1,3 @@
+# certificates must stay byte-identical (SOURCES.md records their sha256)
+*.cer binary
+*.pem binary
