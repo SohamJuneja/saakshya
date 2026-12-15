@@ -46,3 +46,24 @@ python analysis/run_experiment.py
   Real deployment needs keys inside the secure element (Phase 3).
 - `analysis/simulate_recapture.py` fakes a screen photo for testing code only.
   All reported detection results must come from real photos in `dataset/`.
+
+## Demo app (Saakshya Verify)
+
+```bash
+pip install -r requirements.txt
+streamlit run app/saakshya_app.py
+```
+
+- **Verify any image:** layered report (C2PA provenance, metadata and AI markers,
+  screen recapture via FFT moire, tampering via Error Level Analysis) and one verdict:
+  VERIFIED CAPTURE, AI-GENERATED, TAMPERED AFTER SIGNING, LIKELY A PHOTO OF A SCREEN,
+  SUSPICIOUS or UNVERIFIED.
+- **Capture and sign:** checks the scene first and signs only if it is not a screen.
+- Demo files are in `samples/demo/`.
+
+## Experiment 3: real phone photos
+
+```bash
+python dataset/ingest.py dataset/raw
+python analysis/score_dataset.py
+```

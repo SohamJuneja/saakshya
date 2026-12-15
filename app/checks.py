@@ -1,0 +1,221 @@
+"""
+Saakshya Verify: the checks behind the demo app.
+
+Every image goes through four independent layers. Each layer answers one
+question and returns plain data, so the app (or a script) can show it.
+
+  1. Provenance   Does the image carry Content Credentials (C2PA)?
+                  Is the signature valid, and who signed it?
+  2. Metadata     What do EXIF and embedded tags say? Camera, editing
+                  software, or an AI generator?
+  3. Recapture    Is this a photo of a screen? (FFT moire score)
+  4. Tampering    Error Level Analysis (ELA): regions that were pasted
+                  or edited often recompress differently.
+
+No single layer is proof. The final verdict combines them.
+"""
+import io
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ExifTags
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "analysis"))
+sys.path.insert(0, str(ROOT / "signing"))
+
+import c2pa                                                   # noqa: E402
+from moire import moire_score, load_gray, spectrum, residual_peaks, BAND  # noqa: E402
+
+CA_CERT = ROOT / "certs" / "ca_cert.pem"
+DEFAULT_THRESHOLD = 5.3        # from Experiment 2; to be re-tuned on real photos
+
+AI_MARKERS = {
+    "trainedAlgorithmicMedia": "C2PA/IPTC tag: trained algorithmic media (AI-generated)",
+    "compositeWithTrainedAlgorithmicMedia": "C2PA/IPTC tag: composite with AI-generated content",
+    "OpenAI": "OpenAI (ChatGPT / DALL-E)",
+    "DALL-E": "DALL-E",
+    "Midjourney": "Midjourney",
+    "Stable Diffusion": "Stable Diffusion",
+    "stable-diffusion": "Stable Diffusion",
+    "Adobe Firefly": "Adobe Firefly",
+    "Google AI": "Google generative AI",
+    "Imagen": "Google Imagen",
+    "Gemini": "Google Gemini",
+    "Grok": "xAI Grok",
+    "Leonardo.Ai": "Leonardo.Ai",
+}
+EDITOR_MARKERS = ["Photoshop", "GIMP", "Canva", "Lightroom", "Snapseed", "PicsArt",
+                  "Pixlr", "Affinity", "paint.net", "Fotor"]
+
+
+# ---------------------------------------------------------------- 1. provenance
+def _mime(data):
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[4:12] in (b"ftypheic", b"ftypmif1", b"ftypheix"):
+        return "image/heic"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def check_provenance(data):
+    """Reads C2PA Content Credentials, if any."""
+    out = {"has_manifest": False, "trusted": False, "valid": False, "failures": [],
+           "signer": None, "generator": None, "ai_declared": False,
+           "saakshya_capture": None, "error": None}
+    ctx = None
+    if CA_CERT.exists():
+        ctx = c2pa.Context(settings=c2pa.Settings.from_dict({
+            "trust": {"trust_anchors": CA_CERT.read_text()},
+            "verify": {"verify_trust": True}}))
+    try:
+        reader = c2pa.Reader(_mime(data), io.BytesIO(data), context=ctx) if ctx \
+            else c2pa.Reader(_mime(data), io.BytesIO(data))
+    except Exception as e:                       # no manifest, or unreadable
+        msg = str(e)
+        if "ManifestNotFound" not in type(e).__name__ and "not found" not in msg.lower() \
+                and "JumbfNotFound" not in msg:
+            out["error"] = msg[:200]
+        return out
+
+    raw = reader.json()
+    d = json.loads(raw)
+    out["has_manifest"] = True
+    state = reader.get_validation_state()
+    codes = [s["code"] for s in d.get("validation_status") or []]
+    out["failures"] = codes
+    out["trusted"] = state == "Trusted" and not codes
+    out["valid"] = all(c == "signingCredential.untrusted" for c in codes)
+
+    active = d["manifests"][d["active_manifest"]]
+    sig = active.get("signature_info") or {}
+    out["signer"] = sig.get("issuer") or sig.get("common_name")
+    gi = active.get("claim_generator_info") or []
+    out["generator"] = (gi[0].get("name") if gi else None) or active.get("claim_generator")
+    out["ai_declared"] = "trainedAlgorithmicMedia" in raw
+    for a in active.get("assertions", []):
+        if a.get("label") == "saakshya.capture":
+            out["saakshya_capture"] = a.get("data")
+    return out
+
+
+# ------------------------------------------------------------------ 2. metadata
+def check_metadata(data, img):
+    out = {"camera": None, "software": None, "datetime": None,
+           "ai_hints": [], "editor_hints": [], "format": img.format,
+           "size": f"{img.width} x {img.height}"}
+    try:
+        exif = img.getexif()
+        tags = {ExifTags.TAGS.get(k, k): v for k, v in exif.items()}
+        make, model = str(tags.get("Make", "")).strip("\x00 "), str(tags.get("Model", "")).strip("\x00 ")
+        out["camera"] = (make + " " + model).strip() or None
+        out["software"] = str(tags.get("Software", "")).strip("\x00 ") or None
+        out["datetime"] = str(tags.get("DateTime", "")).strip("\x00 ") or None
+    except Exception:
+        pass
+    # PNG text chunks (Stable Diffusion writes its prompt in "parameters")
+    info_text = " ".join(f"{k}={v}" for k, v in (img.info or {}).items()
+                         if isinstance(v, str))
+    if "parameters" in (img.info or {}):
+        out["ai_hints"].append("PNG 'parameters' chunk (Stable Diffusion style prompt)")
+    blob = data[:2_000_000].decode("latin-1") + info_text
+    for key, label in AI_MARKERS.items():
+        if key in blob and label not in out["ai_hints"]:
+            out["ai_hints"].append(label)
+    for key in EDITOR_MARKERS:
+        if key.lower() in blob.lower():
+            out["editor_hints"].append(key)
+    return out
+
+
+# ----------------------------------------------------------------- 3. recapture
+def check_recapture(img, threshold=DEFAULT_THRESHOLD):
+    score, _ = moire_score(img)
+    gray = load_gray(img)
+    resid, band, _ = residual_peaks(spectrum(gray))
+    peaks = np.where(band, np.clip(resid, 0, 4), 0) / 4.0
+    import matplotlib.cm as cm
+    peaks_rgb = (cm.magma(peaks)[:, :, :3] * 255).astype(np.uint8)
+    return {"score": round(float(score), 2), "threshold": threshold,
+            "screen_like": score >= threshold, "peaks_image": peaks_rgb}
+
+
+# ----------------------------------------------------------------- 4. tampering
+def check_ela(img, quality=90, scale=20):
+    rgb = img.convert("RGB")
+    buf = io.BytesIO()
+    rgb.save(buf, "JPEG", quality=quality)
+    re = Image.open(io.BytesIO(buf.getvalue())).convert("RGB")
+    diff = np.abs(np.asarray(rgb, np.int16) - np.asarray(re, np.int16)).max(axis=2)
+    heat = np.clip(diff * scale, 0, 255).astype(np.uint8)
+    # how uneven is the error? edited regions stand out against the rest
+    h, w = diff.shape
+    bs = max(16, min(h, w) // 16)
+    blocks = [diff[y:y + bs, x:x + bs].mean() for y in range(0, h - bs + 1, bs)
+              for x in range(0, w - bs + 1, bs)]
+    blocks = np.array(blocks) if blocks else np.array([diff.mean()])
+    unevenness = float(blocks.max() / (np.median(blocks) + 1e-6))
+    import matplotlib.cm as cm
+    heat_rgb = (cm.inferno(heat / 255.0)[:, :, :3] * 255).astype(np.uint8)
+    return {"mean_error": round(float(diff.mean()), 2),
+            "unevenness": round(unevenness, 2), "heatmap": heat_rgb}
+
+
+# ------------------------------------------------------------------- verdict
+def verdict(prov, meta, recap, ela):
+    """Combines the layers into one result: (level, title, reasons)."""
+    reasons = []
+    if prov["ai_declared"] or meta["ai_hints"]:
+        src = meta["ai_hints"] or ["C2PA manifest"]
+        reasons.append("Image declares it was made by AI: " + ", ".join(src))
+        if prov["has_manifest"] and prov["signer"]:
+            reasons.append(f"Signed by: {prov['signer']}")
+        return "fake", "AI-GENERATED", reasons
+
+    if prov["has_manifest"] and not prov["valid"]:
+        reasons.append("Content Credentials present but broken: " + ", ".join(prov["failures"][:3]))
+        return "fake", "TAMPERED AFTER SIGNING", reasons
+
+    if prov["has_manifest"] and prov["trusted"] and prov.get("saakshya_capture"):
+        rc = prov["saakshya_capture"].get("recapture_check", {})
+        reasons.append("Valid signature from a trusted Saakshya capture device")
+        if rc.get("status") == "passed":
+            reasons.append(f"Scene check passed at capture time (moire score {rc.get('moire_score')})")
+        reasons.append("Image unchanged since capture")
+        return "verified", "VERIFIED CAPTURE", reasons
+
+    flags = []
+    if recap["screen_like"]:
+        flags.append(f"Screen pattern detected (moire score {recap['score']} >= {recap['threshold']})")
+    if meta["editor_hints"]:
+        flags.append("Edited with: " + ", ".join(meta["editor_hints"]))
+    if ela["unevenness"] > 6:
+        flags.append(f"Uneven compression error (ELA {ela['unevenness']}), possible local edit")
+    if prov["has_manifest"] and prov["valid"]:
+        flags.append(f"Signed, but not by a device we trust (signer: {prov['signer'] or 'unknown'})")
+    if flags:
+        title = "LIKELY A PHOTO OF A SCREEN" if recap["screen_like"] else "SUSPICIOUS"
+        return "suspicious", title, flags
+
+    reasons.append("No provenance, but no red flags found")
+    if not meta["camera"]:
+        reasons.append("No camera information in metadata")
+    return "unverified", "UNVERIFIED", reasons
+
+
+def analyse(data, threshold=DEFAULT_THRESHOLD):
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    prov = check_provenance(data)
+    meta = check_metadata(data, img)
+    recap = check_recapture(img, threshold)
+    ela = check_ela(img)
+    level, title, reasons = verdict(prov, meta, recap, ela)
+    return {"level": level, "title": title, "reasons": reasons,
+            "provenance": prov, "metadata": meta, "recapture": recap, "ela": ela}

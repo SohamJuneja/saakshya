@@ -1,0 +1,148 @@
+"""
+Saakshya: demo app.
+
+Run from the repo root:
+    streamlit run app/saakshya_app.py
+
+Tab 1  Verify any image  : layered authenticity report
+Tab 2  Capture and sign  : check the scene, then sign only if it passes
+"""
+import io
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import streamlit as st
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "signing"))
+
+if not (ROOT / "certs" / "device_key.pem").exists():      # first run on a new laptop
+    subprocess.run([sys.executable, str(ROOT / "signing" / "make_test_certs.py")], check=True)
+
+from checks import analyse, check_recapture, DEFAULT_THRESHOLD  # noqa: E402
+from sign import sign_photo                                     # noqa: E402
+
+st.set_page_config(page_title="Saakshya", page_icon="🛡️", layout="wide")
+
+COLORS = {"verified": "#1f8a4c", "fake": "#c0392b", "suspicious": "#d68910",
+          "unverified": "#5d6d7e"}
+
+st.markdown("""
+<style>
+.verdict {padding: 18px 22px; border-radius: 10px; color: white; margin-bottom: 8px;}
+.verdict h2 {margin: 0; color: white; font-size: 1.6rem;}
+.verdict p {margin: 6px 0 0 0; font-size: 1rem;}
+.layer {font-size: 0.85rem; color: #888; text-transform: uppercase; letter-spacing: .05em;}
+</style>""", unsafe_allow_html=True)
+
+with st.sidebar:
+    st.header("Saakshya")
+    st.write("Proving which photos are real, and catching the ones that are not.")
+    threshold = st.slider("Screen detection threshold (moire score)", 3.0, 9.0,
+                          DEFAULT_THRESHOLD, 0.1,
+                          help="Tuned on simulated data in Experiment 2. "
+                               "Will be re-tuned on our real phone dataset.")
+    st.caption("Layers: provenance (C2PA) · metadata · recapture (FFT moire) · tampering (ELA)")
+
+
+def show_verdict(r):
+    color = COLORS[r["level"]]
+    items = "".join(f"<p>• {x}</p>" for x in r["reasons"])
+    st.markdown(f"<div class='verdict' style='background:{color}'><h2>{r['title']}</h2>{items}</div>",
+                unsafe_allow_html=True)
+
+
+def show_layers(r, img):
+    p, m, rc, e = r["provenance"], r["metadata"], r["recapture"], r["ela"]
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("<div class='layer'>Layer 1 · Provenance (C2PA)</div>", unsafe_allow_html=True)
+        if not p["has_manifest"]:
+            st.write("No Content Credentials found.")
+        else:
+            st.write(f"**Signature:** {'trusted' if p['trusted'] else ('valid, untrusted signer' if p['valid'] else 'BROKEN')}")
+            st.write(f"**Signed by:** {p['signer'] or 'unknown'}")
+            st.write(f"**Made with:** {p['generator'] or 'unknown'}")
+            if p["failures"]:
+                st.write("**Issues:** " + ", ".join(p["failures"]))
+        st.markdown("<div class='layer'>Layer 2 · Metadata</div>", unsafe_allow_html=True)
+        st.write(f"**Camera:** {m['camera'] or 'none recorded'}")
+        st.write(f"**Software:** {m['software'] or 'none recorded'}")
+        st.write(f"**Format / size:** {m['format']} · {m['size']}")
+        if m["ai_hints"]:
+            st.write("**AI markers:** " + ", ".join(m["ai_hints"]))
+        if m["editor_hints"]:
+            st.write("**Editor markers:** " + ", ".join(m["editor_hints"]))
+    with c2:
+        st.markdown("<div class='layer'>Layer 3 · Recapture (photo of a screen?)</div>",
+                    unsafe_allow_html=True)
+        st.metric("Moire score", rc["score"],
+                  delta="screen-like" if rc["screen_like"] else "normal",
+                  delta_color="inverse" if rc["screen_like"] else "off")
+        st.image(rc["peaks_image"], caption="Frequency peaks (bright spots = screen grid)", width=260)
+        st.markdown("<div class='layer'>Layer 4 · Tampering (Error Level Analysis)</div>",
+                    unsafe_allow_html=True)
+        st.write(f"Mean error {e['mean_error']} · unevenness {e['unevenness']}")
+        st.image(e["heatmap"], caption="ELA heatmap: edited regions often glow differently",
+                 width=420)
+
+
+tab1, tab2 = st.tabs(["🔍 Verify any image", "📷 Capture and sign"])
+
+with tab1:
+    st.subheader("Is this image real?")
+    st.write("Upload any photo or document image. Saakshya checks it in four layers.")
+    up = st.file_uploader("Image", type=["jpg", "jpeg", "png", "webp"], key="verify")
+    if up:
+        data = up.getvalue()
+        img = Image.open(io.BytesIO(data))
+        left, right = st.columns([1, 2])
+        with left:
+            st.image(img, use_container_width=True)
+        with right:
+            with st.spinner("Checking..."):
+                r = analyse(data, threshold)
+            show_verdict(r)
+        st.divider()
+        show_layers(r, img)
+
+with tab2:
+    st.subheader("Capture, check, then sign")
+    st.write("The camera signs a photo only if the scene passes the screen check. "
+             "A photo of a screen is refused, so a fake shown on a monitor never gets a valid signature.")
+    src = st.radio("Source", ["Upload a phone photo", "Laptop camera"], horizontal=True)
+    shot = st.camera_input("Take a photo") if src == "Laptop camera" else \
+        st.file_uploader("Photo", type=["jpg", "jpeg", "png"], key="capture")
+    if shot:
+        img = Image.open(io.BytesIO(shot.getvalue())).convert("RGB")
+        rc = check_recapture(img, threshold)
+        a, b = st.columns([1, 2])
+        with a:
+            st.image(img, use_container_width=True)
+        with b:
+            if rc["screen_like"]:
+                st.markdown(f"<div class='verdict' style='background:{COLORS['fake']}'>"
+                            f"<h2>REFUSED: looks like a screen</h2>"
+                            f"<p>Moire score {rc['score']} is above the threshold {threshold}. "
+                            f"This photo will not be signed.</p></div>", unsafe_allow_html=True)
+            else:
+                with tempfile.TemporaryDirectory() as td:
+                    src_p, dst_p = Path(td) / "in.jpg", Path(td) / "signed.jpg"
+                    img.save(src_p, "JPEG", quality=95)
+                    sign_photo(str(src_p), str(dst_p), capture_check={
+                        "status": "passed", "method": "fft_moire",
+                        "moire_score": rc["score"], "threshold": threshold})
+                    signed = dst_p.read_bytes()
+                st.markdown(f"<div class='verdict' style='background:{COLORS['verified']}'>"
+                            f"<h2>SIGNED</h2><p>Scene check passed (moire score {rc['score']}). "
+                            f"Photo signed with Content Credentials by Saakshya Capture Device 001.</p></div>",
+                            unsafe_allow_html=True)
+                st.download_button("Download signed photo", signed, "saakshya_signed.jpg",
+                                   "image/jpeg")
+                st.caption("Upload the downloaded file in the Verify tab: it shows VERIFIED CAPTURE. "
+                           "Edit it in any app and upload again: it no longer verifies.")
+            st.image(rc["peaks_image"], caption="Frequency peaks", width=240)
