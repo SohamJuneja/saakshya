@@ -44,8 +44,8 @@ with st.sidebar:
     st.write("Proving which photos are real, and catching the ones that are not.")
     threshold = st.slider("Screen detection threshold (moire score)", 3.0, 9.0,
                           DEFAULT_THRESHOLD, 0.1,
-                          help="Tuned on simulated data in Experiment 2. "
-                               "Will be re-tuned on our real phone dataset.")
+                          help="Re-tuned on our first real phone photos (Experiment 3). "
+                               "Was 5.3 on simulated data.")
     st.caption("Layers: provenance (C2PA) · metadata · recapture (FFT moire) · tampering (ELA)")
 
 

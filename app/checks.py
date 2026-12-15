@@ -30,7 +30,7 @@ import c2pa                                                   # noqa: E402
 from moire import moire_score, load_gray, spectrum, residual_peaks, BAND  # noqa: E402
 
 CA_CERT = ROOT / "certs" / "ca_cert.pem"
-DEFAULT_THRESHOLD = 5.3        # from Experiment 2; to be re-tuned on real photos
+DEFAULT_THRESHOLD = 3.5        # re-tuned on real phone pilot (Experiment 3, S25 Ultra); was 5.3 on simulated data
 
 AI_MARKERS = {
     "trainedAlgorithmicMedia": "C2PA/IPTC tag: trained algorithmic media (AI-generated)",
