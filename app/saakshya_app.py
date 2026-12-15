@@ -23,7 +23,9 @@ sys.path.insert(0, str(ROOT / "signing"))
 if not (ROOT / "certs" / "device_key.pem").exists():      # first run on a new laptop
     subprocess.run([sys.executable, str(ROOT / "signing" / "make_test_certs.py")], check=True)
 
-from checks import analyse, check_recapture, DEFAULT_THRESHOLD  # noqa: E402
+from checks import analyse, check_recapture, DEFAULT_THRESHOLD, recapture_method  # noqa: E402
+
+RECAPTURE = recapture_method()      # "v2" unless SAAKSHYA_RECAPTURE=v1 or its model is missing
 from sign import sign_photo                                     # noqa: E402
 
 st.set_page_config(page_title="Saakshya", page_icon="🛡️", layout="wide")
@@ -42,11 +44,17 @@ st.markdown("""
 with st.sidebar:
     st.header("Saakshya")
     st.write("Proving which photos are real, and catching the ones that are not.")
-    threshold = st.slider("Screen detection threshold (moire score)", 3.0, 9.0,
-                          DEFAULT_THRESHOLD, 0.1,
-                          help="Re-tuned on our first real phone photos (Experiment 3). "
-                               "Was 5.3 on simulated data.")
-    st.caption("Layers: provenance (C2PA) · metadata · recapture (FFT moire) · tampering (ELA) "
+    if RECAPTURE == "v2":
+        threshold = st.slider("Screen detection threshold (v2 P(screen))", 0.0, 1.0,
+                              float(DEFAULT_THRESHOLD), 0.01,
+                              help="Recapture v2 model, threshold picked on the dev split "
+                                   "(at most 1 false alarm on dev real photos).")
+    else:
+        threshold = st.slider("Screen detection threshold (v1 moire score)", 3.0, 9.0,
+                              float(DEFAULT_THRESHOLD), 0.1,
+                              help="Picked on the dev split (at most 1 false alarm on dev real photos). "
+                                   "Was 5.3 on simulated data, 3.5 on the 5-photo pilot.")
+    st.caption("Layers: provenance (C2PA) · metadata · recapture (moire v2: tiles, scales, colour, banding) · tampering (ELA) "
                "· AI pixel analysis · document check (Aadhaar Secure QR, off by default)")
 
 
@@ -91,10 +99,13 @@ def show_layers(r, img):
     with c2:
         st.markdown("<div class='layer'>Layer 3 · Recapture (photo of a screen?)</div>",
                     unsafe_allow_html=True)
-        st.metric("Moire score", rc["score"],
+        st.metric("Screen score (v2 P(screen))" if rc["method"] == "v2" else "Moire score (v1)", rc["score"],
                   delta="screen-like" if rc["screen_like"] else "normal",
                   delta_color="inverse" if rc["screen_like"] else "off")
-        st.image(rc["peaks_image"], caption="Frequency peaks (bright spots = screen grid)", width=260)
+        if rc["method"] == "v2":
+            st.caption(f"v1 centre-crop moire score: {rc['v1_score']} · features: "
+                       + ", ".join(f"{k} {v}" for k, v in rc["features"].items()))
+        st.image(rc["peaks_image"], caption="Frequency peaks, centre crop (bright spots = screen grid)", width=260)
         st.markdown("<div class='layer'>Layer 4 · Tampering (Error Level Analysis)</div>",
                     unsafe_allow_html=True)
         st.write(f"Mean error {e['mean_error']} · unevenness {e['unevenness']}")
@@ -178,18 +189,18 @@ with tab2:
             if rc["screen_like"]:
                 st.markdown(f"<div class='verdict' style='background:{COLORS['fake']}'>"
                             f"<h2>REFUSED: looks like a screen</h2>"
-                            f"<p>Moire score {rc['score']} is above the threshold {threshold}. "
+                            f"<p>Screen score {rc['score']} ({rc['method']}) is at or above the threshold {threshold}. "
                             f"This photo will not be signed.</p></div>", unsafe_allow_html=True)
             else:
                 with tempfile.TemporaryDirectory() as td:
                     src_p, dst_p = Path(td) / "in.jpg", Path(td) / "signed.jpg"
                     img.save(src_p, "JPEG", quality=95)
                     sign_photo(str(src_p), str(dst_p), capture_check={
-                        "status": "passed", "method": "fft_moire",
+                        "status": "passed", "method": f"recapture_{rc['method']}",
                         "moire_score": rc["score"], "threshold": threshold})
                     signed = dst_p.read_bytes()
                 st.markdown(f"<div class='verdict' style='background:{COLORS['verified']}'>"
-                            f"<h2>SIGNED</h2><p>Scene check passed (moire score {rc['score']}). "
+                            f"<h2>SIGNED</h2><p>Scene check passed (screen score {rc['score']}, {rc['method']}). "
                             f"Photo signed with Content Credentials by Saakshya Capture Device 001.</p></div>",
                             unsafe_allow_html=True)
                 st.download_button("Download signed photo", signed, "saakshya_signed.jpg",

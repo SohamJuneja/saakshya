@@ -1,0 +1,37 @@
+{
+  "version": 2,
+  "features": [
+    "lum_s1",
+    "lum_s2",
+    "lum_s4",
+    "chroma",
+    "rows"
+  ],
+  "transform": "log1p",
+  "mean": [
+    1.686305,
+    1.669866,
+    1.578957,
+    1.695085,
+    3.994642
+  ],
+  "scale": [
+    0.164894,
+    0.202416,
+    0.199175,
+    0.103107,
+    0.521907
+  ],
+  "coef": [
+    0.244334,
+    0.814245,
+    -0.356733,
+    -0.349114,
+    -0.639069
+  ],
+  "intercept": 0.025381,
+  "threshold": 0.71,
+  "threshold_rule": "lowest value (2 decimals, rounded up) with at most 1 false alarm on dev real photos, using leave-one-out dev probabilities",
+  "trained_on": "dev split of dataset/eval_split.json: 13 real, 13 screen (Galaxy S25 Ultra, laptop LCD)",
+  "trained": "2026-12-15"
+}

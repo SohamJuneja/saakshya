@@ -54,7 +54,30 @@ SIGNER_UNTRUSTED = "untrusted"
 # Dev real top scores 7.92, 3.88, 3.58 -> 3.89. History: 5.3 (simulated data),
 # 3.5 (5-photo pilot). Test-split results are in out/benchmark_*_test*.md.
 V1_THRESHOLD = 3.89
-DEFAULT_THRESHOLD = V1_THRESHOLD
+# Recapture v2 (analysis/recapture_v2.py): multi-tile, multi-scale, chroma and
+# row-banding features in a logistic regression trained on the DEV split only;
+# coefficients and threshold live in app/recapture_v2_model.json. Its threshold
+# (P(screen) >= 0.71) was picked like v1's (at most 1 false alarm on dev real),
+# using leave-one-out dev probabilities. Chosen over v1 because it scored higher
+# on the TEST split (ROC-AUC 0.750 vs 0.601, 12 real vs 12 screen; paired
+# bootstrap 95% CI of the gain -0.09..+0.39, so not yet conclusive).
+# v1 stays available: SAAKSHYA_RECAPTURE=v1, or automatically if the JSON is missing.
+import recapture_v2  # noqa: E402
+RECAPTURE_V2_MODEL = recapture_v2.load_model()
+
+
+def recapture_method(method=None):
+    m = (method or os.environ.get("SAAKSHYA_RECAPTURE", "")).strip().lower()
+    if m == "v1" or RECAPTURE_V2_MODEL is None:
+        return "v1"
+    return "v2"
+
+
+def recapture_default_threshold(method=None):
+    return RECAPTURE_V2_MODEL["threshold"] if recapture_method(method) == "v2" else V1_THRESHOLD
+
+
+DEFAULT_THRESHOLD = recapture_default_threshold()   # for the active method
 ELA_THRESHOLD = 6              # ELA unevenness above this is flagged as a possible local edit
 # Layer 5 model: best ROC-AUC (0.823) of 5 candidates in analysis/layer5_eval.py
 # (out/layer5_eval_2026-12-15_1604.md), apache-2.0, SwinV2, ~780 MB.
@@ -204,15 +227,29 @@ def check_metadata(data, img):
 
 
 # ----------------------------------------------------------------- 3. recapture
-def check_recapture(img, threshold=DEFAULT_THRESHOLD):
-    score, _ = moire_score(img)
+def check_recapture(img, threshold=None, method=None):
+    """Screen-recapture score. v2 (default when its model JSON exists) returns
+    P(screen); v1 returns the centre-crop moire score. Both are always computed
+    cheaply enough to report v1 alongside v2."""
+    method = recapture_method(method)
+    v1, _ = moire_score(img)
     gray = load_gray(img)
     resid, band, _ = residual_peaks(spectrum(gray))
     peaks = np.where(band, np.clip(resid, 0, 4), 0) / 4.0
     import matplotlib.cm as cm
     peaks_rgb = (cm.magma(peaks)[:, :, :3] * 255).astype(np.uint8)
-    return {"score": round(float(score), 2), "threshold": threshold,
-            "screen_like": score >= threshold, "peaks_image": peaks_rgb}
+    out = {"method": method, "v1_score": round(float(v1), 2), "v2_prob": None, "features": None,
+           "peaks_image": peaks_rgb}
+    if method == "v2":
+        feats = recapture_v2.features(img)
+        prob = recapture_v2.predict(RECAPTURE_V2_MODEL, feats)
+        out.update(v2_prob=round(prob, 3), features={k: round(v, 2) for k, v in feats.items()},
+                   score=round(prob, 3))
+    else:
+        out["score"] = round(float(v1), 2)
+    out["threshold"] = recapture_default_threshold(method) if threshold is None else threshold
+    out["screen_like"] = out["score"] >= out["threshold"]
+    return out
 
 
 # ----------------------------------------------------------------- 4. tampering
@@ -350,7 +387,10 @@ def verdict(prov, meta, recap, ela, aipix=None):
         flags.append(f"Pixel analysis: {aipix['prob_ai'] * 100:.0f}% AI probability "
                      f"({aipix['model']})")
     if recap["screen_like"]:
-        flags.append(f"Grid-like frequency peaks (score {recap['score']} >= {recap['threshold']}): typical of a photo of a screen or of AI image upscaling")
+        what = (f"screen-recapture model P(screen) {recap['score']} >= {recap['threshold']}"
+                if recap.get("method") == "v2" else f"score {recap['score']} >= {recap['threshold']}")
+        flags.append(f"Grid-like frequency peaks ({what}): typical of a photo of a screen "
+                     "or of AI image upscaling")
     if meta["editor_hints"]:
         flags.append("Edited with: " + ", ".join(meta["editor_hints"]))
     if ela["unevenness"] > ELA_THRESHOLD:
@@ -376,12 +416,14 @@ def verdict(prov, meta, recap, ela, aipix=None):
     return "unverified", "UNVERIFIED", reasons
 
 
-def analyse(data, threshold=DEFAULT_THRESHOLD, ai_threshold=None):
+def analyse(data, threshold=None, ai_threshold=None, recapture=None):
+    """threshold: recapture threshold for the active method (None = its default).
+    recapture: "v1" or "v2" (None = SAAKSHYA_RECAPTURE or v2 when available)."""
     img = Image.open(io.BytesIO(data))
     img.load()
     prov = check_provenance(data)
     meta = check_metadata(data, img)
-    recap = check_recapture(img, threshold)
+    recap = check_recapture(img, threshold, recapture)
     ela = check_ela(img)
     aipix = check_ai_pixels(img, ai_threshold)
     doc = check_document_layer(img)

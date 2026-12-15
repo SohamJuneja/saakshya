@@ -20,7 +20,7 @@ the app's verdict with the true class (the folder name).
 Reports
   - confusion matrix, per-class precision / recall, overall accuracy
   - raw signal quality per layer, independent of thresholds:
-      moire score ROC-AUC        screen vs real
+      recapture score ROC-AUC    screen vs real (active method, and v1)
       ELA unevenness ROC-AUC     edited vs real
       AI-marker hit rate         ai vs ai_stripped
       Layer 5 P(AI) ROC-AUC      ai_stripped vs real
@@ -29,7 +29,7 @@ Reports
 Writes out/benchmark_<YYYY-MM-DD_HHMM>.md and .json so runs can be compared.
 
 Usage:
-    python analysis/benchmark.py [--split dev|test|all] [--threshold T] [--ai-threshold T] [--label name]
+    python analysis/benchmark.py [--split dev|test|all] [--recapture v1|v2] [--threshold T] [--ai-threshold T] [--label name]
 """
 import argparse
 import json
@@ -40,7 +40,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
-from checks import analyse, DEFAULT_THRESHOLD, ELA_THRESHOLD, AI_PIXEL_THRESHOLD  # noqa: E402
+from checks import analyse, ELA_THRESHOLD, AI_PIXEL_THRESHOLD, recapture_method  # noqa: E402
 sys.path.insert(0, str(ROOT / "analysis"))
 from eval_split import in_split, split_of  # noqa: E402
 
@@ -75,7 +75,7 @@ def git_commit():
         return "unknown"
 
 
-def run(eval_dir, threshold, ai_threshold=None, split="all"):
+def run(eval_dir, threshold, ai_threshold=None, split="all", recapture=None):
     rows = []
     for folder, truth in FOLDER_TRUTH.items():
         d = eval_dir / folder
@@ -85,13 +85,15 @@ def run(eval_dir, threshold, ai_threshold=None, split="all"):
                         if x.is_file() and x.suffix.lower() in IMAGE_EXT):
             if not in_split(f"{folder}/{p.name}", split):
                 continue
-            r = analyse(p.read_bytes(), threshold, ai_threshold)
+            r = analyse(p.read_bytes(), threshold, ai_threshold, recapture)
             prov, meta = r["provenance"], r["metadata"]
             rows.append({
                 "file": f"{folder}/{p.name}", "folder": folder, "true": truth,
                 "split": split_of(f"{folder}/{p.name}"),
                 "pred": VERDICT_CLASS[r["title"]], "verdict": r["title"],
-                "moire": r["recapture"]["score"], "ela": r["ela"]["unevenness"],
+                "moire": r["recapture"]["score"], "v1": r["recapture"]["v1_score"],
+                "rthr": r["recapture"]["threshold"], "rmethod": r["recapture"]["method"],
+                "ela": r["ela"]["unevenness"],
                 "ai_marker": bool(meta["ai_hints"] or prov["ai_declared"]),
                 "editor_marker": bool(meta["editor_hints"]),
                 "has_manifest": prov["has_manifest"],
@@ -101,16 +103,16 @@ def run(eval_dir, threshold, ai_threshold=None, split="all"):
     return rows
 
 
-def error_severity(r, threshold):
+def error_severity(r):
     """How badly wrong an error is, roughly in 'fraction of the threshold' units.
     Bigger = the signal pointed further the wrong way."""
     t, p = r["true"], r["pred"]
     if t == "screen":
-        return (threshold - r["moire"]) / threshold
+        return (r["rthr"] - r["moire"]) / r["rthr"]
     if t == "edited":
         return (ELA_THRESHOLD - r["ela"]) / ELA_THRESHOLD
     if t == "real" and p == "screen":
-        return (r["moire"] - threshold) / threshold
+        return (r["moire"] - r["rthr"]) / r["rthr"]
     if t == "real" and p == "edited":
         return (r["ela"] - ELA_THRESHOLD) / ELA_THRESHOLD
     if t == "ai":
@@ -118,7 +120,7 @@ def error_severity(r, threshold):
     return 0.0
 
 
-def summarise(rows, threshold):
+def summarise(rows):
     cm = {t: {p: 0 for p in CLASSES} for t in CLASSES}
     for r in rows:
         cm[r["true"]][r["pred"]] += 1
@@ -136,6 +138,7 @@ def summarise(rows, threshold):
     ai_hits, st_hits = by("ai", "ai_marker"), by("ai_stripped", "ai_marker")
     layers = {
         "moire_auc_screen_vs_real": roc_auc(by("screen", "moire"), by("real", "moire")),
+        "v1_auc_screen_vs_real": roc_auc(by("screen", "v1"), by("real", "v1")),
         "ela_auc_edited_vs_real": roc_auc(
             [r["ela"] for r in rows if r["true"] == "edited"], by("real", "ela")),
         "ai_marker_hit_rate_ai": sum(ai_hits) / len(ai_hits) if ai_hits else None,
@@ -144,7 +147,7 @@ def summarise(rows, threshold):
             [x for x in by("ai_stripped", "prob_ai") if x is not None],
             [x for x in by("real", "prob_ai") if x is not None]),
     }
-    errors = [dict(r, severity=round(error_severity(r, threshold), 3))
+    errors = [dict(r, severity=round(error_severity(r), 3))
               for r in rows if r["true"] != r["pred"]]
     errors.sort(key=lambda r: r["severity"], reverse=True)
     # top N per true class, so one class with many errors can't hide the others
@@ -163,7 +166,7 @@ def fmt(x, pct=False):
 
 def to_markdown(meta, s):
     L = [f"# Saakshya benchmark {meta['run']}", "",
-         f"commit `{meta['commit']}` · split **{meta['split']}** · moire threshold {meta['threshold']} · "
+         f"commit `{meta['commit']}` · split **{meta['split']}** · recapture {meta['recapture']} threshold {meta['threshold']} · "
          f"AI pixel threshold {meta['ai_threshold']} · ELA threshold {meta['ela_threshold']} · {s['n']} images", "",
          "Images per folder: " + ", ".join(f"{k} {v}" for k, v in meta["folders"].items()), "",
          f"**Overall accuracy: {fmt(s['accuracy'], True)}**", "",
@@ -179,7 +182,8 @@ def to_markdown(meta, s):
     ly = s["layers"]
     L += ["", "## Layer signal quality (threshold-free)", "",
           "| layer | measure | value |", "| --- | --- | ---: |",
-          f"| recapture | moire score ROC-AUC, screen vs real | {fmt(ly['moire_auc_screen_vs_real'])} |",
+          f"| recapture ({meta['recapture']}, active) | score ROC-AUC, screen vs real | {fmt(ly['moire_auc_screen_vs_real'])} |",
+          f"| recapture v1 (centre crop) | moire ROC-AUC, screen vs real | {fmt(ly.get('v1_auc_screen_vs_real'))} |",
           f"| tampering | ELA unevenness ROC-AUC, edited vs real | {fmt(ly['ela_auc_edited_vs_real'])} |",
           f"| AI markers | hit rate on ai/ | {fmt(ly['ai_marker_hit_rate_ai'], True)} |",
           f"| AI markers | hit rate on ai_stripped/ | {fmt(ly['ai_marker_hit_rate_ai_stripped'], True)} |",
@@ -205,8 +209,10 @@ def to_markdown(meta, s):
 def main():
     ap = argparse.ArgumentParser(description="Benchmark Saakshya Verify on dataset/eval")
     ap.add_argument("--eval", default=str(ROOT / "dataset" / "eval"))
-    ap.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
-                    help="recapture threshold (default: the one in checks.py)")
+    ap.add_argument("--recapture", choices=["v1", "v2"], default=None,
+                    help="recapture method (default: v2 if its model exists, or SAAKSHYA_RECAPTURE)")
+    ap.add_argument("--threshold", type=float, default=None,
+                    help="recapture threshold for that method (default: the one in checks.py)")
     ap.add_argument("--ai-threshold", type=float, default=AI_PIXEL_THRESHOLD,
                     help="Layer 5 threshold (default: the one in checks.py)")
     ap.add_argument("--split", choices=["dev", "test", "all"], default="all",
@@ -214,13 +220,14 @@ def main():
     ap.add_argument("--label", default="", help="added to the output file name")
     args = ap.parse_args()
 
-    rows = run(Path(args.eval), args.threshold, args.ai_threshold, args.split)
+    rows = run(Path(args.eval), args.threshold, args.ai_threshold, args.split, args.recapture)
     if not rows:
         sys.exit(f"no images found under {args.eval}")
-    s = summarise(rows, args.threshold)
+    s = summarise(rows)
     now = datetime.now()
     meta = {"run": now.strftime("%Y-%m-%d %H:%M"), "commit": git_commit(),
-            "threshold": args.threshold, "ai_threshold": args.ai_threshold, "split": args.split,
+            "recapture": recapture_method(args.recapture), "threshold": rows[0]["rthr"],
+            "ai_threshold": args.ai_threshold, "split": args.split,
             "ela_threshold": ELA_THRESHOLD,
             "folders": {f: sum(r["folder"] == f for r in rows) for f in FOLDER_TRUTH}}
     md = to_markdown(meta, s)
