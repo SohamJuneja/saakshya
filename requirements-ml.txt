@@ -1,0 +1,9 @@
+# Optional: Layer 5 (AI pixel analysis) and analysis/layer5_eval.py.
+# Kept out of requirements.txt so the Streamlit Cloud app stays light;
+# without these, Layer 5 reports "not available" and everything else works.
+#
+#   pip install -r requirements.txt -r requirements-ml.txt
+#
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.15
+transformers>=5.27
