@@ -21,7 +21,7 @@ Needs requirements-ml.txt (torch CPU + transformers). Model weights are
 downloaded to the Hugging Face cache, never into the repo.
 
 Usage:
-    python analysis/layer5_eval.py [--models id1 id2 ...] [--max-side 1024]
+    python analysis/layer5_eval.py [--models id1 id2 ...] [--max-side 1024] [--split dev|test|all]
 """
 import argparse
 import json
@@ -35,6 +35,8 @@ import numpy as np
 from PIL import Image, ImageOps
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "analysis"))
+from eval_split import in_split  # noqa: E402
 EVAL = ROOT / "dataset" / "eval"
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 NEG_FOLDERS = ("real", "screen", "edited")
@@ -63,13 +65,15 @@ def generator_of(name):
     return m.group(0) if m else "other"
 
 
-def load_images(max_side):
+def load_images(max_side, split="all"):
     """Every eval image once, EXIF-rotated, RGB, longest side <= max_side.
     Models resize to 224-384 px anyway; this keeps 9 MB PNGs fast."""
     items = []
     for folder in ("ai_stripped",) + NEG_FOLDERS:
         for p in sorted(x for x in (EVAL / folder).iterdir()
                         if x.is_file() and x.suffix.lower() in IMAGE_EXT):
+            if not in_split(f"{folder}/{p.name}", split):
+                continue
             with Image.open(p) as im:
                 img = ImageOps.exif_transpose(im).convert("RGB")
             img.thumbnail((max_side, max_side), Image.LANCZOS)
@@ -136,10 +140,11 @@ def main():
     ap = argparse.ArgumentParser(description="Compare AI-image classifiers on dataset/eval")
     ap.add_argument("--models", nargs="*", default=[c[0] for c in CANDIDATES])
     ap.add_argument("--max-side", type=int, default=1024)
+    ap.add_argument("--split", choices=["dev", "test", "all"], default="all")
     args = ap.parse_args()
     meta = {c[0]: c for c in CANDIDATES}
 
-    items = load_images(args.max_side)
+    items = load_images(args.max_side, args.split)
     n_pos = sum(it["positive"] for it in items)
     counts = {f: sum(it["folder"] == f for it in items) for f in ("ai_stripped",) + NEG_FOLDERS}
     print(f"loaded {len(items)} images: {counts}")
@@ -161,7 +166,7 @@ def main():
                 key=lambda r: (r["auc"], r["tpr_zero_fa_real"]), reverse=True)
     gens = sorted({it["generator"] for it in items if it["positive"]})
     now = datetime.now()
-    L = [f"# Layer 5 candidates: AI-image classifiers ({now:%Y-%m-%d %H:%M})", "",
+    L = [f"# Layer 5 candidates: AI-image classifiers ({now:%Y-%m-%d %H:%M}, split: {args.split})", "",
          f"Positives: ai_stripped/ ({n_pos}, metadata removed). Negatives: "
          + ", ".join(f"{f}/ ({counts[f]})" for f in NEG_FOLDERS) + ". "
          f"Images downscaled to max {args.max_side}px before each model's own processor.", "",
@@ -188,7 +193,7 @@ def main():
 
     out = ROOT / "out"
     out.mkdir(exist_ok=True)
-    stem = out / f"layer5_eval_{now:%Y-%m-%d_%H%M}"
+    stem = out / f"layer5_eval_{now:%Y-%m-%d_%H%M}_{args.split}"
     stem.with_suffix(".md").write_text(md, encoding="utf-8")
     per_image = [{"file": it["file"], "folder": it["folder"], "generator": it["generator"],
                   **{r["model"]: round(r["probs"][i], 4) for r in ok}}

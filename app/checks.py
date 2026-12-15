@@ -48,15 +48,22 @@ PUBLIC_EKU_CONFIG = "cc_store.cfg"
 SIGNER_SAAKSHYA = "Saakshya device"
 SIGNER_KNOWN = "known issuer (trusted list)"
 SIGNER_UNTRUSTED = "untrusted"
-DEFAULT_THRESHOLD = 3.5        # re-tuned on real phone pilot (Experiment 3, S25 Ultra); was 5.3 on simulated data
+# Moire v1 threshold (flag if score >= threshold). Chosen on the DEV split only
+# (dataset/eval_split.json, 13 real photos, S25 Ultra) with analysis/pick_thresholds.py:
+# lowest value, rounded up to 2 decimals, giving at most 1 false alarm on dev real/.
+# Dev real top scores 7.92, 3.88, 3.58 -> 3.89. History: 5.3 (simulated data),
+# 3.5 (5-photo pilot). Test-split results are in out/benchmark_*_test*.md.
+V1_THRESHOLD = 3.89
+DEFAULT_THRESHOLD = V1_THRESHOLD
 ELA_THRESHOLD = 6              # ELA unevenness above this is flagged as a possible local edit
 # Layer 5 model: best ROC-AUC (0.823) of 5 candidates in analysis/layer5_eval.py
 # (out/layer5_eval_2026-12-15_1604.md), apache-2.0, SwinV2, ~780 MB.
 AI_PIXEL_MODEL = "haywoodsloan/ai-image-detector-deploy"
-# Lowest P(AI) with zero false alarms on dataset/eval/real/: the highest real
-# photo scored 0.0878 (old05), rounded up to 0.10. Picked on only 5 real photos,
-# so re-check it as the dataset grows.
-AI_PIXEL_THRESHOLD = 0.10
+# Layer 5 threshold (flag if P(AI) >= threshold). Chosen on the DEV split only
+# with analysis/pick_thresholds.py: lowest value, rounded up to 2 decimals, giving
+# at most 1 false alarm on the 13 dev real photos. Dev real top P(AI) 0.0897,
+# 0.0631, 0.014 -> 0.07. Was 0.10 (zero false alarms on the 5-photo pilot).
+AI_PIXEL_THRESHOLD = 0.07
 AI_PIXEL_MAX_SIDE = 1024       # downscale before the model's processor (same as layer5_eval.py)
 AI_LABELS = {"ai", "artificial", "fake", "ai-generated", "ai_generated", "generated"}
 
@@ -250,9 +257,10 @@ def _ai_pixel_model():
     return proc, model, idx, torch
 
 
-def check_ai_pixels(img):
+def check_ai_pixels(img, threshold=None):
+    threshold = AI_PIXEL_THRESHOLD if threshold is None else threshold
     out = {"available": False, "model": AI_PIXEL_MODEL, "prob_ai": None,
-           "threshold": AI_PIXEL_THRESHOLD, "ai_like": False, "reason": None}
+           "threshold": threshold, "ai_like": False, "reason": None}
     if os.environ.get("SAAKSHYA_LAYER5", "").strip().lower() in ("off", "0", "false", "no"):
         out["reason"] = "switched off (SAAKSHYA_LAYER5=off)"
         return out
@@ -266,7 +274,7 @@ def check_ai_pixels(img):
     with torch.no_grad():
         logits = model(**proc(images=rgb, return_tensors="pt")).logits
     prob = float(torch.softmax(logits, -1)[0, idx])
-    out.update(available=True, prob_ai=round(prob, 4), ai_like=prob >= AI_PIXEL_THRESHOLD)
+    out.update(available=True, prob_ai=round(prob, 4), ai_like=prob >= threshold)
     return out
 
 
@@ -368,14 +376,14 @@ def verdict(prov, meta, recap, ela, aipix=None):
     return "unverified", "UNVERIFIED", reasons
 
 
-def analyse(data, threshold=DEFAULT_THRESHOLD):
+def analyse(data, threshold=DEFAULT_THRESHOLD, ai_threshold=None):
     img = Image.open(io.BytesIO(data))
     img.load()
     prov = check_provenance(data)
     meta = check_metadata(data, img)
     recap = check_recapture(img, threshold)
     ela = check_ela(img)
-    aipix = check_ai_pixels(img)
+    aipix = check_ai_pixels(img, ai_threshold)
     doc = check_document_layer(img)
     level, title, reasons = _with_document(verdict(prov, meta, recap, ela, aipix), doc)
     return {"level": level, "title": title, "reasons": reasons,

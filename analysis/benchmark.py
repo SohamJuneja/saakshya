@@ -29,7 +29,7 @@ Reports
 Writes out/benchmark_<YYYY-MM-DD_HHMM>.md and .json so runs can be compared.
 
 Usage:
-    python analysis/benchmark.py [--eval dataset/eval] [--threshold 3.5]
+    python analysis/benchmark.py [--split dev|test|all] [--threshold T] [--ai-threshold T] [--label name]
 """
 import argparse
 import json
@@ -40,7 +40,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
-from checks import analyse, DEFAULT_THRESHOLD, ELA_THRESHOLD  # noqa: E402
+from checks import analyse, DEFAULT_THRESHOLD, ELA_THRESHOLD, AI_PIXEL_THRESHOLD  # noqa: E402
+sys.path.insert(0, str(ROOT / "analysis"))
+from eval_split import in_split, split_of  # noqa: E402
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 WORST_PER_CLASS = 3
@@ -73,7 +75,7 @@ def git_commit():
         return "unknown"
 
 
-def run(eval_dir, threshold):
+def run(eval_dir, threshold, ai_threshold=None, split="all"):
     rows = []
     for folder, truth in FOLDER_TRUTH.items():
         d = eval_dir / folder
@@ -81,10 +83,13 @@ def run(eval_dir, threshold):
             continue
         for p in sorted(x for x in d.iterdir()
                         if x.is_file() and x.suffix.lower() in IMAGE_EXT):
-            r = analyse(p.read_bytes(), threshold)
+            if not in_split(f"{folder}/{p.name}", split):
+                continue
+            r = analyse(p.read_bytes(), threshold, ai_threshold)
             prov, meta = r["provenance"], r["metadata"]
             rows.append({
                 "file": f"{folder}/{p.name}", "folder": folder, "true": truth,
+                "split": split_of(f"{folder}/{p.name}"),
                 "pred": VERDICT_CLASS[r["title"]], "verdict": r["title"],
                 "moire": r["recapture"]["score"], "ela": r["ela"]["unevenness"],
                 "ai_marker": bool(meta["ai_hints"] or prov["ai_declared"]),
@@ -158,8 +163,8 @@ def fmt(x, pct=False):
 
 def to_markdown(meta, s):
     L = [f"# Saakshya benchmark {meta['run']}", "",
-         f"commit `{meta['commit']}` · moire threshold {meta['threshold']} · "
-         f"ELA threshold {meta['ela_threshold']} · {s['n']} images", "",
+         f"commit `{meta['commit']}` · split **{meta['split']}** · moire threshold {meta['threshold']} · "
+         f"AI pixel threshold {meta['ai_threshold']} · ELA threshold {meta['ela_threshold']} · {s['n']} images", "",
          "Images per folder: " + ", ".join(f"{k} {v}" for k, v in meta["folders"].items()), "",
          f"**Overall accuracy: {fmt(s['accuracy'], True)}**", "",
          "## Confusion matrix (rows = true, columns = predicted)", "",
@@ -200,22 +205,30 @@ def to_markdown(meta, s):
 def main():
     ap = argparse.ArgumentParser(description="Benchmark Saakshya Verify on dataset/eval")
     ap.add_argument("--eval", default=str(ROOT / "dataset" / "eval"))
-    ap.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    ap.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
+                    help="recapture threshold (default: the one in checks.py)")
+    ap.add_argument("--ai-threshold", type=float, default=AI_PIXEL_THRESHOLD,
+                    help="Layer 5 threshold (default: the one in checks.py)")
+    ap.add_argument("--split", choices=["dev", "test", "all"], default="all",
+                    help="dataset/eval_split.json side to evaluate (default all)")
+    ap.add_argument("--label", default="", help="added to the output file name")
     args = ap.parse_args()
 
-    rows = run(Path(args.eval), args.threshold)
+    rows = run(Path(args.eval), args.threshold, args.ai_threshold, args.split)
     if not rows:
         sys.exit(f"no images found under {args.eval}")
     s = summarise(rows, args.threshold)
     now = datetime.now()
     meta = {"run": now.strftime("%Y-%m-%d %H:%M"), "commit": git_commit(),
-            "threshold": args.threshold, "ela_threshold": ELA_THRESHOLD,
+            "threshold": args.threshold, "ai_threshold": args.ai_threshold, "split": args.split,
+            "ela_threshold": ELA_THRESHOLD,
             "folders": {f: sum(r["folder"] == f for r in rows) for f in FOLDER_TRUTH}}
     md = to_markdown(meta, s)
 
     out = ROOT / "out"
     out.mkdir(exist_ok=True)
-    stem = out / f"benchmark_{now.strftime('%Y-%m-%d_%H%M')}"
+    stem = out / (f"benchmark_{now.strftime('%Y-%m-%d_%H%M')}_{args.split}"
+                  + (f"_{args.label}" if args.label else ""))
     stem.with_suffix(".md").write_text(md, encoding="utf-8")
     stem.with_suffix(".json").write_text(
         json.dumps({"meta": meta, "summary": s, "images": rows}, indent=2), encoding="utf-8")

@@ -24,7 +24,8 @@ This script makes two kinds of variants:
                      blur       one region blurred (e.g. hiding a detail)
                      bright     one region brightened or darkened
                    EDITS_PER_PHOTO edits per real photo, chosen with a fixed
-                   seed, so every run gives the same files.
+                   seed, so every run gives the same files. Splice donors
+                   come from the same dev/test side (dataset/eval_split.json).
 
 Running it again deletes and regenerates ai_stripped/* and edited/gen_*.
 Hand-placed files in edited/ are never touched.
@@ -41,6 +42,9 @@ import numpy as np
 from PIL import Image, ImageFilter, ImageEnhance
 
 ROOT = Path(__file__).resolve().parent.parent
+import sys  # noqa: E402
+sys.path.insert(0, str(ROOT / "analysis"))
+from eval_split import split_of  # noqa: E402  (None for every file if no split exists yet)
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
 EDITS_PER_PHOTO = 2
 EDIT_KINDS = ("splice", "copymove", "blur", "bright")
@@ -144,7 +148,9 @@ def main():
         for kind in kinds:
             donor = None
             if kind == "splice":
-                others = [r for r in reals if r != p]
+                # donor from the same dev/test side, so no pixels leak across the split
+                side = split_of(f"real/{p.name}")
+                others = [r for r in reals if r != p and split_of(f"real/{r.name}") == side]
                 if not others:
                     kind = "copymove"
                 else:
