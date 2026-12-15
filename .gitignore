@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 .venv/
 dataset/raw/
+dataset/eval/
