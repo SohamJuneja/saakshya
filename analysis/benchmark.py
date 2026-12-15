@@ -23,7 +23,7 @@ Reports
       moire score ROC-AUC        screen vs real
       ELA unevenness ROC-AUC     edited vs real
       AI-marker hit rate         ai vs ai_stripped
-  - the 10 worst errors with their scores
+  - the worst errors per true class (top 3 each) with their scores
 
 Writes out/benchmark_<YYYY-MM-DD_HHMM>.md and .json so runs can be compared.
 
@@ -42,6 +42,7 @@ sys.path.insert(0, str(ROOT / "app"))
 from checks import analyse, DEFAULT_THRESHOLD, ELA_THRESHOLD  # noqa: E402
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+WORST_PER_CLASS = 3
 CLASSES = ["real", "screen", "ai", "edited"]
 FOLDER_TRUTH = {"real": "real", "screen": "screen", "ai": "ai",
                 "ai_stripped": "ai", "edited": "edited"}
@@ -135,9 +136,12 @@ def summarise(rows, threshold):
     errors = [dict(r, severity=round(error_severity(r, threshold), 3))
               for r in rows if r["true"] != r["pred"]]
     errors.sort(key=lambda r: r["severity"], reverse=True)
+    # top N per true class, so one class with many errors can't hide the others
+    worst = {c: [e for e in errors if e["true"] == c][:WORST_PER_CLASS] for c in CLASSES}
     return {"confusion": cm, "per_class": per_class,
             "accuracy": correct / len(rows) if rows else None,
-            "n": len(rows), "layers": layers, "worst_errors": errors[:10]}
+            "n": len(rows), "layers": layers, "worst_errors": worst,
+            "errors_per_class": {c: sum(e["true"] == c for e in errors) for c in CLASSES}}
 
 
 def fmt(x, pct=False):
@@ -169,15 +173,20 @@ def to_markdown(meta, s):
           f"| AI markers | hit rate on ai/ | {fmt(ly['ai_marker_hit_rate_ai'], True)} |",
           f"| AI markers | hit rate on ai_stripped/ | {fmt(ly['ai_marker_hit_rate_ai_stripped'], True)} |",
           "", "ROC-AUC 0.5 = no better than chance, 1.0 = perfect separation.", "",
-          "## 10 worst errors", ""]
-    if not s["worst_errors"]:
-        L.append("None.")
-    else:
-        L += ["| file | true | verdict | moire | ELA | AI marker | severity |",
-              "| --- | --- | --- | ---: | ---: | :---: | ---: |"]
-        for e in s["worst_errors"]:
-            L.append(f"| {e['file']} | {e['true']} | {e['verdict']} | {e['moire']} | "
+          f"## Worst errors per true class (top {WORST_PER_CLASS} each)", ""]
+    for c in CLASSES:
+        errs = s["worst_errors"][c]
+        L.append(f"**{c}** ({s['errors_per_class'][c]} errors)")
+        L.append("")
+        if not errs:
+            L += ["None.", ""]
+            continue
+        L += ["| file | verdict | moire | ELA | AI marker | severity |",
+              "| --- | --- | ---: | ---: | :---: | ---: |"]
+        for e in errs:
+            L.append(f"| {e['file']} | {e['verdict']} | {e['moire']} | "
                      f"{e['ela']} | {'yes' if e['ai_marker'] else 'no'} | {e['severity']} |")
+        L.append("")
     return "\n".join(L) + "\n"
 
 
