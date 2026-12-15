@@ -121,6 +121,47 @@ card match the QR: a genuine QR can be pasted onto a forged card. The app
 therefore shows the QR's photo and masked details next to the uploaded image
 for a human to compare.
 
+## Testing on your own Aadhaar
+
+Only on your own laptop. Files go in `dataset/private/` (git-ignored).
+
+1. **e-Aadhaar PDF**: download it from https://myaadhaar.uidai.gov.in
+   ("Download Aadhaar"). Save it as `dataset/private/eaadhaar.pdf`.
+2. **Card photo**: photograph the printed card or letter with your phone:
+   flat, in good light, QR in focus and filling at least about a third of the
+   frame (the QR should be 400 px or more wide). Save it as
+   `dataset/private/card_photo.jpg`.
+3. Run (from the repo root, with the venv):
+
+   ```
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
+   .venv\Scripts\python.exe analysis\check_aadhaar.py dataset\private\eaadhaar.pdf
+   .venv\Scripts\python.exe analysis\check_aadhaar.py dataset\private\card_photo.jpg --save-photo
+   ```
+
+   For the PDF you are prompted for the password (first 4 letters of the
+   name in CAPITALS + year of birth). Optional `pip install pypdfium2` lets
+   it also render whole pages if the embedded image is not found.
+4. In the app: `set SAAKSHYA_AADHAAR=on` (PowerShell: `$env:SAAKSHYA_AADHAAR="on"`),
+   then `streamlit run app/saakshya_app.py` and upload the card photo (for the
+   PDF, upload a screenshot of the page or the `--save-photo`-style render).
+
+**Expected for a genuine Aadhaar**: `status: SIGNATURE_VALID`, your name's
+initial with `***`, your year of birth, the last 4 digits of your Aadhaar as
+"ref ID ends", the date the QR was generated, the matching key (a recent
+e-Aadhaar should match `uidai_offline_publickey_2026.cer`, DS ... 06; an
+older card the key valid when it was printed), and `QR photo decoded: True`.
+In the app: the normal verdict plus the first reason "Aadhaar QR signed by
+UIDAI: genuine data" and the QR photo next to your image.
+
+**If it says `SIGNATURE_INVALID` on your genuine Aadhaar**, that is a bug in
+our reading of the format, not a forgery: note the version and "QR
+generated" date it prints (both masked-safe) and the QR attempt, and do not
+treat FORGED DOCUMENT as reliable until this is resolved. This first real
+test is what confirms the signature step against UIDAI's keys.
+
+`NO_QR` means the QR could not be read: retake the photo closer and sharper.
+
 ## Privacy rules in this repo
 
 - Real Aadhaar files and anything decoded from them live only in
