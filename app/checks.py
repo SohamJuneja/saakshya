@@ -5,7 +5,10 @@ Every image goes through four independent layers. Each layer answers one
 question and returns plain data, so the app (or a script) can show it.
 
   1. Provenance   Does the image carry Content Credentials (C2PA)?
-                  Is the signature valid, and who signed it?
+                  Is the signature valid, and who signed it? Signers are
+                  sorted into: our own Saakshya capture devices, known
+                  issuers on the public C2PA trust lists (certs_public/),
+                  or untrusted.
   2. Metadata     What do EXIF and embedded tags say? Camera, editing
                   software, or an AI generator?
   3. Recapture    Is this a photo of a screen? (FFT moire score)
@@ -14,6 +17,7 @@ question and returns plain data, so the app (or a script) can show it.
 
 No single layer is proof. The final verdict combines them.
 """
+import functools
 import io
 import json
 import sys
@@ -30,6 +34,13 @@ import c2pa                                                   # noqa: E402
 from moire import moire_score, load_gray, spectrum, residual_peaks, BAND  # noqa: E402
 
 CA_CERT = ROOT / "certs" / "ca_cert.pem"
+PUBLIC_DIR = ROOT / "certs_public"      # filled by signing/update_trust_list.py
+PUBLIC_ANCHORS = ("c2pa_trust_list.pem", "cc_anchors.pem")
+PUBLIC_ALLOWED = "cc_allowed.pem"
+PUBLIC_EKU_CONFIG = "cc_store.cfg"
+SIGNER_SAAKSHYA = "Saakshya device"
+SIGNER_KNOWN = "known issuer (trusted list)"
+SIGNER_UNTRUSTED = "untrusted"
 DEFAULT_THRESHOLD = 3.5        # re-tuned on real phone pilot (Experiment 3, S25 Ultra); was 5.3 on simulated data
 ELA_THRESHOLD = 6              # ELA unevenness above this is flagged as a possible local edit
 
@@ -65,19 +76,48 @@ def _mime(data):
     return "image/jpeg"
 
 
+def _context(trust):
+    return c2pa.Context(settings=c2pa.Settings.from_dict({
+        "trust": trust, "verify": {"verify_trust": True}}))
+
+
+@functools.lru_cache(maxsize=1)
+def _trust_contexts():
+    """Two separate trust stores, so we know WHICH one vouched for a signer.
+    A rogue CA that copies our CA's name is still untrusted, because only
+    the real Saakshya CA certificate is in the first store."""
+    saakshya = _context({"trust_anchors": CA_CERT.read_text()}) if CA_CERT.exists() else None
+    anchors = "".join((PUBLIC_DIR / f).read_text() for f in PUBLIC_ANCHORS
+                      if (PUBLIC_DIR / f).exists())
+    public = None
+    if anchors:
+        trust = {"trust_anchors": anchors}
+        if (PUBLIC_DIR / PUBLIC_ALLOWED).exists():
+            trust["allowed_list"] = (PUBLIC_DIR / PUBLIC_ALLOWED).read_text()
+        if (PUBLIC_DIR / PUBLIC_EKU_CONFIG).exists():
+            trust["trust_config"] = (PUBLIC_DIR / PUBLIC_EKU_CONFIG).read_text()
+        public = _context(trust)
+    return saakshya, public
+
+
+def _read(data, ctx):
+    """Returns (manifest_json_text, validation_state, failure_codes)."""
+    reader = c2pa.Reader(_mime(data), io.BytesIO(data), context=ctx) if ctx \
+        else c2pa.Reader(_mime(data), io.BytesIO(data))
+    raw = reader.json()
+    codes = [s["code"] for s in json.loads(raw).get("validation_status") or []]
+    return raw, reader.get_validation_state(), codes
+
+
 def check_provenance(data):
-    """Reads C2PA Content Credentials, if any."""
+    """Reads C2PA Content Credentials, if any, and checks the signer against
+    our Saakshya CA first, then the public C2PA trust lists."""
     out = {"has_manifest": False, "trusted": False, "valid": False, "failures": [],
-           "signer": None, "generator": None, "ai_declared": False,
-           "saakshya_capture": None, "error": None}
-    ctx = None
-    if CA_CERT.exists():
-        ctx = c2pa.Context(settings=c2pa.Settings.from_dict({
-            "trust": {"trust_anchors": CA_CERT.read_text()},
-            "verify": {"verify_trust": True}}))
+           "signer": None, "signer_category": None, "generator": None,
+           "ai_declared": False, "saakshya_capture": None, "error": None}
+    saakshya_ctx, public_ctx = _trust_contexts()
     try:
-        reader = c2pa.Reader(_mime(data), io.BytesIO(data), context=ctx) if ctx \
-            else c2pa.Reader(_mime(data), io.BytesIO(data))
+        raw, state, codes = _read(data, saakshya_ctx)
     except Exception as e:                       # no manifest, or unreadable
         msg = str(e)
         if "ManifestNotFound" not in type(e).__name__ and "not found" not in msg.lower() \
@@ -85,13 +125,18 @@ def check_provenance(data):
             out["error"] = msg[:200]
         return out
 
-    raw = reader.json()
-    d = json.loads(raw)
     out["has_manifest"] = True
-    state = reader.get_validation_state()
-    codes = [s["code"] for s in d.get("validation_status") or []]
+    if saakshya_ctx and state == "Trusted" and not codes:
+        out["signer_category"] = SIGNER_SAAKSHYA
+    elif public_ctx:
+        raw, state, codes = _read(data, public_ctx)
+        out["signer_category"] = SIGNER_KNOWN if state == "Trusted" and not codes \
+            else SIGNER_UNTRUSTED
+    else:
+        out["signer_category"] = SIGNER_UNTRUSTED
+    d = json.loads(raw)
     out["failures"] = codes
-    out["trusted"] = state == "Trusted" and not codes
+    out["trusted"] = out["signer_category"] in (SIGNER_SAAKSHYA, SIGNER_KNOWN)
     out["valid"] = all(c == "signingCredential.untrusted" for c in codes)
 
     active = d["manifests"][d["active_manifest"]]
@@ -175,15 +220,20 @@ def verdict(prov, meta, recap, ela):
     if prov["ai_declared"] or meta["ai_hints"]:
         src = meta["ai_hints"] or ["C2PA manifest"]
         reasons.append("Image declares it was made by AI: " + ", ".join(src))
-        if prov["has_manifest"] and prov["signer"]:
-            reasons.append(f"Signed by: {prov['signer']}")
+        if prov["has_manifest"]:
+            if prov["signer_category"] == SIGNER_KNOWN:
+                reasons.append(f"Signature trusted: {prov['signer'] or 'unknown signer'} "
+                               "is a known issuer on the C2PA trust list")
+            elif prov["signer"]:
+                reasons.append(f"Signed by: {prov['signer']} (signature not trusted)")
         return "fake", "AI-GENERATED", reasons
 
     if prov["has_manifest"] and not prov["valid"]:
         reasons.append("Content Credentials present but broken: " + ", ".join(prov["failures"][:3]))
         return "fake", "TAMPERED AFTER SIGNING", reasons
 
-    if prov["has_manifest"] and prov["trusted"] and prov.get("saakshya_capture"):
+    # Only our own capture devices can produce VERIFIED CAPTURE.
+    if prov["signer_category"] == SIGNER_SAAKSHYA and prov.get("saakshya_capture"):
         rc = prov["saakshya_capture"].get("recapture_check", {})
         reasons.append("Valid signature from a trusted Saakshya capture device")
         if rc.get("status") == "passed":
@@ -198,13 +248,17 @@ def verdict(prov, meta, recap, ela):
         flags.append("Edited with: " + ", ".join(meta["editor_hints"]))
     if ela["unevenness"] > ELA_THRESHOLD:
         flags.append(f"Uneven compression error (ELA {ela['unevenness']}), possible local edit")
-    if prov["has_manifest"] and prov["valid"]:
-        flags.append(f"Signed, but not by a device we trust (signer: {prov['signer'] or 'unknown'})")
+    if prov["has_manifest"] and prov["valid"] and prov["signer_category"] == SIGNER_UNTRUSTED:
+        flags.append(f"Signed, but by an untrusted certificate (signer: {prov['signer'] or 'unknown'})")
     if flags:
         title = "UNNATURAL FREQUENCY PATTERN" if recap["screen_like"] else "SUSPICIOUS"
         return "suspicious", title, flags
 
-    reasons.append("Cannot confirm this is a real camera photo: no Content Credentials")
+    if prov["has_manifest"] and prov["signer_category"] == SIGNER_KNOWN:
+        reasons.append(f"Content Credentials with a trusted signature from a known issuer "
+                       f"({prov['signer'] or 'unknown'}), but not from a Saakshya capture device")
+    else:
+        reasons.append("Cannot confirm this is a real camera photo: no Content Credentials")
     if not meta["camera"]:
         reasons.append("No camera information in metadata (common in AI-generated or exported images)")
     return "unverified", "UNVERIFIED", reasons

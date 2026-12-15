@@ -44,6 +44,11 @@ python analysis/run_experiment.py
   Each member can generate their own test certs locally.
 - The certificates are test certificates from our own "Saakshya Test CA".
   Real deployment needs keys inside the secure element (Phase 3).
+- `certs_public/` holds the public C2PA trust anchors (official C2PA trust list and the
+  contentcredentials.org/verify store). They are public and committed. Refresh with
+  `python signing/update_trust_list.py`; sources and dates are in `certs_public/SOURCES.md`.
+  Signers are reported as "Saakshya device", "known issuer (trusted list)" or "untrusted";
+  only a Saakshya device signature can give VERIFIED CAPTURE.
 - `analysis/simulate_recapture.py` fakes a screen photo for testing code only.
   All reported detection results must come from real photos in `dataset/`.
 

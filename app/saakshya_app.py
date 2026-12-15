@@ -65,6 +65,7 @@ def show_layers(r, img):
             st.write("No Content Credentials found.")
         else:
             st.write(f"**Signature:** {'trusted' if p['trusted'] else ('valid, untrusted signer' if p['valid'] else 'BROKEN')}")
+            st.write(f"**Signer category:** {p['signer_category']}")
             st.write(f"**Signed by:** {p['signer'] or 'unknown'}")
             st.write(f"**Made with:** {p['generator'] or 'unknown'}")
             if p["failures"]:
