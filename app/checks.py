@@ -14,17 +14,22 @@ question and returns plain data, so the app (or a script) can show it.
   3. Recapture    Is this a photo of a screen? (FFT moire score)
   4. Tampering    Error Level Analysis (ELA): regions that were pasted
                   or edited often recompress differently.
+  5. AI pixels    A pretrained AI-vs-real image classifier looks at the
+                  pixels only, so it still works when metadata was
+                  stripped. Optional: needs requirements-ml.txt, and can be
+                  switched off with SAAKSHYA_LAYER5=off.
 
 No single layer is proof. The final verdict combines them.
 """
 import functools
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ExifTags
+from PIL import Image, ExifTags, ImageOps
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "analysis"))
@@ -43,6 +48,15 @@ SIGNER_KNOWN = "known issuer (trusted list)"
 SIGNER_UNTRUSTED = "untrusted"
 DEFAULT_THRESHOLD = 3.5        # re-tuned on real phone pilot (Experiment 3, S25 Ultra); was 5.3 on simulated data
 ELA_THRESHOLD = 6              # ELA unevenness above this is flagged as a possible local edit
+# Layer 5 model: best ROC-AUC (0.823) of 5 candidates in analysis/layer5_eval.py
+# (out/layer5_eval_2026-12-15_1604.md), apache-2.0, SwinV2, ~780 MB.
+AI_PIXEL_MODEL = "haywoodsloan/ai-image-detector-deploy"
+# Lowest P(AI) with zero false alarms on dataset/eval/real/: the highest real
+# photo scored 0.0878 (old05), rounded up to 0.10. Picked on only 5 real photos,
+# so re-check it as the dataset grows.
+AI_PIXEL_THRESHOLD = 0.10
+AI_PIXEL_MAX_SIDE = 1024       # downscale before the model's processor (same as layer5_eval.py)
+AI_LABELS = {"ai", "artificial", "fake", "ai-generated", "ai_generated", "generated"}
 
 AI_MARKERS = {
     "trainedAlgorithmicMedia": "C2PA/IPTC tag: trained algorithmic media (AI-generated)",
@@ -213,8 +227,49 @@ def check_ela(img, quality=90, scale=20):
             "unevenness": round(unevenness, 2), "heatmap": heat_rgb}
 
 
+# ---------------------------------------------------------------- 5. AI pixels
+@functools.lru_cache(maxsize=1)
+def _ai_pixel_model():
+    """Loads the classifier once. Returns (processor, model, ai_index, torch)
+    or a string saying why it is not available."""
+    try:
+        import torch
+        from transformers import AutoImageProcessor, AutoModelForImageClassification
+    except ImportError:
+        return "torch/transformers not installed (see requirements-ml.txt)"
+    try:
+        proc = AutoImageProcessor.from_pretrained(AI_PIXEL_MODEL)
+        model = AutoModelForImageClassification.from_pretrained(
+            AI_PIXEL_MODEL, use_safetensors=True).eval()
+        idx = next(int(i) for i, lab in model.config.id2label.items()
+                   if str(lab).lower() in AI_LABELS)
+    except Exception as e:
+        return f"model failed to load: {type(e).__name__}: {str(e)[:120]}"
+    return proc, model, idx, torch
+
+
+def check_ai_pixels(img):
+    out = {"available": False, "model": AI_PIXEL_MODEL, "prob_ai": None,
+           "threshold": AI_PIXEL_THRESHOLD, "ai_like": False, "reason": None}
+    if os.environ.get("SAAKSHYA_LAYER5", "").strip().lower() in ("off", "0", "false", "no"):
+        out["reason"] = "switched off (SAAKSHYA_LAYER5=off)"
+        return out
+    loaded = _ai_pixel_model()
+    if isinstance(loaded, str):
+        out["reason"] = loaded
+        return out
+    proc, model, idx, torch = loaded
+    rgb = ImageOps.exif_transpose(img).convert("RGB")
+    rgb.thumbnail((AI_PIXEL_MAX_SIDE, AI_PIXEL_MAX_SIDE), Image.LANCZOS)
+    with torch.no_grad():
+        logits = model(**proc(images=rgb, return_tensors="pt")).logits
+    prob = float(torch.softmax(logits, -1)[0, idx])
+    out.update(available=True, prob_ai=round(prob, 4), ai_like=prob >= AI_PIXEL_THRESHOLD)
+    return out
+
+
 # ------------------------------------------------------------------- verdict
-def verdict(prov, meta, recap, ela):
+def verdict(prov, meta, recap, ela, aipix=None):
     """Combines the layers into one result: (level, title, reasons)."""
     reasons = []
     if prov["ai_declared"] or meta["ai_hints"]:
@@ -242,6 +297,9 @@ def verdict(prov, meta, recap, ela):
         return "verified", "VERIFIED CAPTURE", reasons
 
     flags = []
+    if aipix and aipix["available"] and aipix["ai_like"]:
+        flags.append(f"Pixel analysis: {aipix['prob_ai'] * 100:.0f}% AI probability "
+                     f"({aipix['model']})")
     if recap["screen_like"]:
         flags.append(f"Grid-like frequency peaks (score {recap['score']} >= {recap['threshold']}): typical of a photo of a screen or of AI image upscaling")
     if meta["editor_hints"]:
@@ -251,7 +309,12 @@ def verdict(prov, meta, recap, ela):
     if prov["has_manifest"] and prov["valid"] and prov["signer_category"] == SIGNER_UNTRUSTED:
         flags.append(f"Signed, but by an untrusted certificate (signer: {prov['signer'] or 'unknown'})")
     if flags:
-        title = "UNNATURAL FREQUENCY PATTERN" if recap["screen_like"] else "SUSPICIOUS"
+        if aipix and aipix["available"] and aipix["ai_like"]:
+            title = "LIKELY AI-GENERATED"     # nothing declared, but the pixels look AI-made
+        elif recap["screen_like"]:
+            title = "UNNATURAL FREQUENCY PATTERN"
+        else:
+            title = "SUSPICIOUS"
         return "suspicious", title, flags
 
     if prov["has_manifest"] and prov["signer_category"] == SIGNER_KNOWN:
@@ -271,6 +334,8 @@ def analyse(data, threshold=DEFAULT_THRESHOLD):
     meta = check_metadata(data, img)
     recap = check_recapture(img, threshold)
     ela = check_ela(img)
-    level, title, reasons = verdict(prov, meta, recap, ela)
+    aipix = check_ai_pixels(img)
+    level, title, reasons = verdict(prov, meta, recap, ela, aipix)
     return {"level": level, "title": title, "reasons": reasons,
-            "provenance": prov, "metadata": meta, "recapture": recap, "ela": ela}
+            "provenance": prov, "metadata": meta, "recapture": recap, "ela": ela,
+            "ai_pixels": aipix}

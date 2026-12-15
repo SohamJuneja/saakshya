@@ -13,7 +13,7 @@ the app's verdict with the true class (the folder name).
 
     verdict                                  predicted class
     VERIFIED CAPTURE, UNVERIFIED             real
-    AI-GENERATED                             ai
+    AI-GENERATED, LIKELY AI-GENERATED        ai
     UNNATURAL FREQUENCY PATTERN              screen
     TAMPERED AFTER SIGNING, SUSPICIOUS       edited
 
@@ -23,6 +23,7 @@ Reports
       moire score ROC-AUC        screen vs real
       ELA unevenness ROC-AUC     edited vs real
       AI-marker hit rate         ai vs ai_stripped
+      Layer 5 P(AI) ROC-AUC      ai_stripped vs real
   - the worst errors per true class (top 3 each) with their scores
 
 Writes out/benchmark_<YYYY-MM-DD_HHMM>.md and .json so runs can be compared.
@@ -48,7 +49,7 @@ FOLDER_TRUTH = {"real": "real", "screen": "screen", "ai": "ai",
                 "ai_stripped": "ai", "edited": "edited"}
 VERDICT_CLASS = {
     "VERIFIED CAPTURE": "real", "UNVERIFIED": "real",
-    "AI-GENERATED": "ai",
+    "AI-GENERATED": "ai", "LIKELY AI-GENERATED": "ai",
     "UNNATURAL FREQUENCY PATTERN": "screen",
     "TAMPERED AFTER SIGNING": "edited", "SUSPICIOUS": "edited",
 }
@@ -89,6 +90,7 @@ def run(eval_dir, threshold):
                 "editor_marker": bool(meta["editor_hints"]),
                 "has_manifest": prov["has_manifest"],
                 "signer_category": prov.get("signer_category"),
+                "prob_ai": (r.get("ai_pixels") or {}).get("prob_ai"),
             })
     return rows
 
@@ -132,6 +134,9 @@ def summarise(rows, threshold):
             [r["ela"] for r in rows if r["true"] == "edited"], by("real", "ela")),
         "ai_marker_hit_rate_ai": sum(ai_hits) / len(ai_hits) if ai_hits else None,
         "ai_marker_hit_rate_ai_stripped": sum(st_hits) / len(st_hits) if st_hits else None,
+        "layer5_auc_ai_stripped_vs_real": roc_auc(
+            [x for x in by("ai_stripped", "prob_ai") if x is not None],
+            [x for x in by("real", "prob_ai") if x is not None]),
     }
     errors = [dict(r, severity=round(error_severity(r, threshold), 3))
               for r in rows if r["true"] != r["pred"]]
@@ -172,6 +177,7 @@ def to_markdown(meta, s):
           f"| tampering | ELA unevenness ROC-AUC, edited vs real | {fmt(ly['ela_auc_edited_vs_real'])} |",
           f"| AI markers | hit rate on ai/ | {fmt(ly['ai_marker_hit_rate_ai'], True)} |",
           f"| AI markers | hit rate on ai_stripped/ | {fmt(ly['ai_marker_hit_rate_ai_stripped'], True)} |",
+          f"| AI pixels (layer 5) | P(AI) ROC-AUC, ai_stripped vs real | {fmt(ly.get('layer5_auc_ai_stripped_vs_real'))} |",
           "", "ROC-AUC 0.5 = no better than chance, 1.0 = perfect separation.", "",
           f"## Worst errors per true class (top {WORST_PER_CLASS} each)", ""]
     for c in CLASSES:

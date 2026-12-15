@@ -46,7 +46,8 @@ with st.sidebar:
                           DEFAULT_THRESHOLD, 0.1,
                           help="Re-tuned on our first real phone photos (Experiment 3). "
                                "Was 5.3 on simulated data.")
-    st.caption("Layers: provenance (C2PA) · metadata · recapture (FFT moire) · tampering (ELA)")
+    st.caption("Layers: provenance (C2PA) · metadata · recapture (FFT moire) · tampering (ELA) "
+               "· AI pixel analysis")
 
 
 def show_verdict(r):
@@ -78,6 +79,15 @@ def show_layers(r, img):
             st.write("**AI markers:** " + ", ".join(m["ai_hints"]))
         if m["editor_hints"]:
             st.write("**Editor markers:** " + ", ".join(m["editor_hints"]))
+        a = r["ai_pixels"]
+        st.markdown("<div class='layer'>Layer 5 · AI pixel analysis</div>", unsafe_allow_html=True)
+        if a["available"]:
+            st.progress(a["prob_ai"], text=f"{a['prob_ai'] * 100:.0f}% AI probability "
+                                            f"(flags at {a['threshold'] * 100:.0f}%)")
+            st.caption(f"Model: {a['model']}")
+        else:
+            st.write("Not available on this deployment.")
+            st.caption(a["reason"] or "")
     with c2:
         st.markdown("<div class='layer'>Layer 3 · Recapture (photo of a screen?)</div>",
                     unsafe_allow_html=True)
