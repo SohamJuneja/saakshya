@@ -192,7 +192,7 @@ def verdict(prov, meta, recap, ela):
 
     flags = []
     if recap["screen_like"]:
-        flags.append(f"Screen pattern detected (moire score {recap['score']} >= {recap['threshold']})")
+        flags.append(f"Grid-like frequency peaks (score {recap['score']} >= {recap['threshold']}): typical of a photo of a screen or of AI image upscaling")
     if meta["editor_hints"]:
         flags.append("Edited with: " + ", ".join(meta["editor_hints"]))
     if ela["unevenness"] > 6:
@@ -200,7 +200,7 @@ def verdict(prov, meta, recap, ela):
     if prov["has_manifest"] and prov["valid"]:
         flags.append(f"Signed, but not by a device we trust (signer: {prov['signer'] or 'unknown'})")
     if flags:
-        title = "LIKELY A PHOTO OF A SCREEN" if recap["screen_like"] else "SUSPICIOUS"
+        title = "UNNATURAL FREQUENCY PATTERN" if recap["screen_like"] else "SUSPICIOUS"
         return "suspicious", title, flags
 
     reasons.append("Cannot confirm this is a real camera photo: no Content Credentials")
